@@ -1,0 +1,17 @@
+[project]
+name = "grokking"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "ipykernel>=7.1.0",
+    "jupyter>=1.1.1",
+    "torch",
+    "torchvision",
+    "torchaudio",
+    "transformers",
+    "matplotlib>=3.10.8",
+    "transformer-lens>=2.16.1",
+    "circuitsvis>=1.43.3",
+]
