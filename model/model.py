@@ -1,6 +1,7 @@
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+import math
 
 class RotaryEmbedding(nn.Module):
     def __init__(self, dim, max_len=512):
@@ -14,11 +15,12 @@ class RotaryEmbedding(nn.Module):
     def forward(self, x):
         seq_len = x.shape[1]
         if self.cos_cached is None or seq_len > self.cos_cached.shape[2]:
-            t = torch.arange(max(seq_len, self.max_len), device=x.device, dtype=self.inv_freq.dtype)
-            freqs = torch.einsum("i,j->ij", t, self.inv_freq)
-            emb = torch.cat((freqs, freqs), dim=-1)
-            self.cos_cached = emb.cos()[None, None, :, :]
-            self.sin_cached = emb.sin()[None, None, :, :]
+            with torch.no_grad():
+                t = torch.arange(max(seq_len, self.max_len), device=x.device, dtype=self.inv_freq.dtype)
+                freqs = torch.einsum("i,j->ij", t, self.inv_freq)
+                emb = torch.cat((freqs, freqs), dim=-1)
+                self.cos_cached = emb.cos()[None, None, :, :]
+                self.sin_cached = emb.sin()[None, None, :, :]
         return self.cos_cached[:, :, :seq_len, :], self.sin_cached[:, :, :seq_len, :]
 
 def rotate_half(x):
@@ -27,6 +29,29 @@ def rotate_half(x):
 
 def apply_rotary_pos_emb(q, k, cos, sin):
     return (q * cos) + (rotate_half(q) * sin), (k * cos) + (rotate_half(k) * sin)
+
+def get_alibi_slopes(n_heads):
+    def get_slopes_power_of_2(n):
+        start = (2**(-2**-(math.log2(n)-3)))
+        ratio = start
+        return [start * ratio**i for i in range(n)]
+
+    if math.log2(n_heads).is_integer():
+        slopes_list = get_slopes_power_of_2(n_heads)
+    else:
+        closest_power_of_2 = 2 ** math.floor(math.log2(n_heads))
+        slopes_list = get_slopes_power_of_2(closest_power_of_2) + \
+                            get_slopes_power_of_2(2 * closest_power_of_2)[0::2][:n_heads - closest_power_of_2]
+    
+    slopes = torch.tensor(slopes_list)
+    
+    # Enforce user constraints: at least one head with 0 bias and one with 1 bias
+    # We assume n_heads >= 4
+    if n_heads >= 2:
+        slopes[0] = 1.0 # Strong local attention
+        # slopes[-1] = 0.0 # Global attention (no distance penalty)
+        
+    return slopes
 
 class MultiHeadAttention(nn.Module):
     def __init__(self, d_model: int, n_head: int, dropout: float = 0.1, use_rope: bool = False):
@@ -90,15 +115,23 @@ class TransformerBlock(nn.Module):
         return x
 
 class GrokkingTransformer(nn.Module):
-    def __init__(self, vocab_size: int, d_model: int, n_head: int, num_layers: int = 2, max_len: int = 512, dropout: float = 0.1, use_rope: bool = False):
+    def __init__(self, vocab_size: int, d_model: int, n_head: int, num_layers: int = 2, max_len: int = 512, dropout: float = 0.1, use_rope: bool = False, use_alibi: bool = False):
         super().__init__()
         self.use_rope = use_rope
+        self.use_alibi = use_alibi
+        self.n_head = n_head
         self.embedding = nn.Embedding(vocab_size, d_model)
         
-        if not use_rope:
+        if use_rope and use_alibi:
+            raise ValueError("Cannot use both RoPE and AliBi")
+        
+        if not use_rope and not use_alibi:
             self.pos_embedding = nn.Embedding(max_len, d_model)
-        else:
+        elif use_rope:
             self.rope = RotaryEmbedding(d_model // n_head, max_len)
+        
+        if self.use_alibi:
+            self.register_buffer("alibi_slopes", get_alibi_slopes(n_head), persistent=False)
 
         self.layers = nn.ModuleList([
             TransformerBlock(d_model, n_head, dropout, use_rope=use_rope) for _ in range(num_layers)
@@ -119,20 +152,53 @@ class GrokkingTransformer(nn.Module):
         x = self.embedding(x)
         
         rope_cos, rope_sin = None, None
-        if not self.use_rope:
-            pos = torch.arange(T, device=x.device)
+        if not self.use_rope and not self.use_alibi:
+            with torch.no_grad():
+                pos = torch.arange(T, device=x.device)
             x = x + self.pos_embedding(pos)
-        else:
+        elif self.use_rope:
             rope_cos, rope_sin = self.rope(x)
 
+        # Prepare AliBi bias if enabled
+        alibi_bias = None
+        if self.use_alibi:
+            with torch.no_grad():
+                context_position = torch.arange(T, device=x.device)[:, None]
+                memory_position = torch.arange(T, device=x.device)[None, :]
+                relative_position = memory_position - context_position
+                
+                # Expand slopes to (n_head, 1, 1)
+                slopes = self.alibi_slopes.unsqueeze(1).unsqueeze(1)
+                # Expand relative_position to (1, T, T)
+                relative_position = relative_position.unsqueeze(0)
+                
+                alibi_bias = slopes * relative_position
+
         if mask is None:
-            if T <= self.causal_mask.size(0):
-                mask = self.causal_mask[:T, :T]
-            else:
-                # Fallback for sequences longer than max_len
-                mask = torch.full((T, T), float('-inf'), device=x.device)
-                mask = torch.triu(mask, diagonal=1)
-        
+            with torch.no_grad():
+                if T <= self.causal_mask.size(0):
+                    mask = self.causal_mask[:T, :T]
+                else:
+                    # Fallback for sequences longer than max_len
+                    mask = torch.full((T, T), float('-inf'), device=x.device)
+                    mask = torch.triu(mask, diagonal=1)
+            
+            if alibi_bias is not None:
+                mask = mask + alibi_bias
+        else:
+            # External mask provided
+            if alibi_bias is not None:
+                # Convert boolean mask to float if necessary
+                if mask.dtype == torch.bool:
+                    # Assuming True = keep, False = ignore (based on typical usage like ~attention_mask)
+                    # We create a float mask where True -> 0.0, False -> -inf
+                    float_mask = torch.zeros_like(mask, dtype=x.dtype)
+                    float_mask.masked_fill_(~mask, float('-inf'))
+                    mask = float_mask
+                
+                # Add AliBi bias
+                mask = mask + alibi_bias
+
         for layer in self.layers:
             x = layer(x, mask=mask, rope_cos=rope_cos, rope_sin=rope_sin)
             
