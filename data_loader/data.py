@@ -305,3 +305,77 @@ class CoTAdditionDataset(Dataset):
             
         seq = torch.tensor(seq, dtype=torch.long)
         return seq[:-1], seq[1:]
+
+class IncrementDataset(Dataset):
+    """
+    Dataset to teach the model to add 1 to a number (increment).
+    Format: n + 1 = <THINK> ... <THINK> n+1 EOS
+    """
+    def __init__(self, min_digits: int, max_digits: int, epoch_size: int = 100000, pad_len: int = 60):
+        super().__init__()
+        self.min_digits = min_digits
+        self.max_digits = max_digits
+        self.epoch_size = epoch_size
+        self.pad_len = pad_len
+
+        self.op_token = 10   # +
+        self.eq_token = 11   # =
+        self.eos_token = 12  # EOS
+        self.pad_token = 13  # PAD
+        self.think_token = 14 # <THINK>
+        self.vocab_size = 15
+
+    def __len__(self):
+        return self.epoch_size
+
+    def __getitem__(self, idx):
+        # Generate random number
+        length = random.randint(self.min_digits, self.max_digits)
+        min_val = 10**(length - 1) if length > 1 else 0
+        max_val = 10**length - 1
+        a = random.randint(min_val, max_val)
+        
+        # We are adding 1
+        b = 1
+        res = a + b
+        
+        a_digits = [int(d) for d in str(a)]
+        b_digits = [1]
+        res_digits = [int(d) for d in str(res)]
+        
+        # CoT: Column-wise addition of a + 1
+        a_rev = a_digits[::-1]
+        
+        cot_tokens = []
+        carry = 0
+        
+        # First digit addition
+        val_a = a_rev[0]
+        total = val_a + 1
+        digit = total % 10
+        carry = total // 10
+        cot_tokens.extend([digit, carry])
+        
+        # Subsequent digits
+        i = 1
+        while i < len(a_rev) or carry > 0:
+            val_a = a_rev[i] if i < len(a_rev) else 0
+            total = val_a + carry
+            digit = total % 10
+            carry = total // 10
+            cot_tokens.extend([digit, carry])
+            i += 1
+            
+        # Sequence
+        seq = a_digits + [self.op_token] + b_digits + [self.eq_token] + \
+              [self.think_token] + cot_tokens + [self.think_token] + \
+              res_digits + [self.eos_token]
+
+        # Padding
+        if len(seq) < self.pad_len:
+            seq = seq + [self.pad_token] * (self.pad_len - len(seq))
+        else:
+            seq = seq[:self.pad_len]
+            
+        seq = torch.tensor(seq, dtype=torch.long)
+        return seq[:-1], seq[1:]
